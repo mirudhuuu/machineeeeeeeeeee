@@ -99,6 +99,60 @@ def guess_task(y):
     return "Regression"
 
 
+def clean_features(X):
+    """
+    Make the feature table safe for scikit-learn:
+      - dates      -> year / month / day / day-of-week numbers
+      - text cols  -> every value converted to a string (fixes the
+                      'uniformly strings or numbers' error), blanks kept as NaN
+      - booleans   -> 0 / 1
+    """
+    X = X.copy()
+    for c in list(X.columns):
+        s = X[c]
+        if pd.api.types.is_datetime64_any_dtype(s):
+            X[f"{c}_year"] = s.dt.year
+            X[f"{c}_month"] = s.dt.month
+            X[f"{c}_day"] = s.dt.day
+            X[f"{c}_dayofweek"] = s.dt.dayofweek
+            X = X.drop(columns=c)
+        elif pd.api.types.is_bool_dtype(s):
+            X[c] = s.astype(int)
+        elif not pd.api.types.is_numeric_dtype(s):
+            X[c] = s.astype(str).where(s.notna(), np.nan)
+    return X
+
+
+def suggest_features(df, target):
+    """
+    Pick sensible default features. Skips columns that only add noise:
+    unique ID columns, constant columns and text columns with too many
+    different values (names, emails, card numbers, ...).
+    Returns (kept_columns, {dropped_column: reason}).
+    """
+    keep, dropped = [], {}
+    n = len(df)
+    for c in df.columns:
+        if c == target:
+            continue
+        s = df[c]
+        nun = s.nunique(dropna=True)
+        if nun <= 1:
+            dropped[c] = "constant / empty"
+        elif pd.api.types.is_datetime64_any_dtype(s):
+            keep.append(c)
+        elif pd.api.types.is_numeric_dtype(s):
+            if pd.api.types.is_integer_dtype(s) and nun == n and n > 20:
+                dropped[c] = "unique ID"
+            else:
+                keep.append(c)
+        elif nun > 50 or nun > 0.5 * n:
+            dropped[c] = "too many unique text values"
+        else:
+            keep.append(c)
+    return keep, dropped
+
+
 def build_preprocessor(X):
     """Impute + scale numeric columns, impute + one-hot encode categorical ones."""
     num_cols = X.select_dtypes(include=np.number).columns.tolist()
@@ -169,9 +223,16 @@ with st.sidebar:
     )
 
     feature_options = [c for c in df.columns if c != target]
+    suggested, dropped_cols = suggest_features(df, target)
     features = st.multiselect(
-        "Feature columns (drop ID columns!)", feature_options, default=feature_options
+        "Feature columns", feature_options, default=suggested,
+        help="ID-like and high-cardinality text columns are removed by default.",
     )
+    if dropped_cols:
+        st.caption(
+            "Auto-excluded: "
+            + ", ".join(f"{k} ({v})" for k, v in dropped_cols.items())
+        )
 
     st.header("3️⃣ Training settings")
     test_size = st.slider("Test size", 0.1, 0.5, 0.2, 0.05)
@@ -192,7 +253,7 @@ if train_btn:
         st.stop()
 
     data = df[features + [target]].dropna(subset=[target]).copy()
-    X, y = data[features], data[target]
+    X, y = clean_features(data[features]), data[target]
 
     label_encoder = None
     if task == "Classification":
